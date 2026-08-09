@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Predictive BTYD Customer Lifetime Value (CLV) Engine</title>
+    <meta name="description" content="Predict customer purchase rates, dropout rates, and expected transaction values using BG/NBD and Gamma-Gamma probabilistic models.">
+    <link rel="stylesheet" href="style.css">
+    <!-- Plotly.js for charts -->
+    <script src="https://cdn.plot.ly/plotly-2.24.1.min.js"></script>
+</head>
+<body>
+    <header>
+        <div class="brand">
+            <div class="brand-icon">CLV</div>
+            <h1>Predictive CLV Dashboard</h1>
+        </div>
+        <button class="theme-toggle-btn" id="theme-toggle">Dark Mode</button>
+    </header>
+
+    <main class="container">
+        <!-- Ingest Section -->
+        <section class="upload-card">
+            <div style="max-width: 600px; margin-bottom: 10px;">
+                <h2 style="font-family: 'Outfit', sans-serif; font-size: 1.4rem; margin-bottom: 10px;">Probabilistic Buy-Till-You-Die (BTYD) Modeler</h2>
+                <p style="color: var(--text-secondary); font-size: 0.9rem;">
+                    Upload raw customer transaction logs. This engine cleans the logs, aggregates them into a summary RFM format, fits BG/NBD & Gamma-Gamma models, and projects 12-month customer values.
+                </p>
+            </div>
+            
+            <div class="upload-zone" id="drop-zone">
+                <div class="upload-icon">📥</div>
+                <div class="upload-title" id="drop-text">Drag and drop your transaction CSV here</div>
+                <div class="upload-subtitle">Files must contain: CustomerID, InvoiceDate, Quantity, UnitPrice</div>
+                <input type="file" id="file-input" accept=".csv" style="display: none;">
+            </div>
+
+            <div style="display: flex; gap: 15px; margin-top: 10px;">
+                <button class="btn-primary" id="btn-select-file">Select CSV File</button>
+                <a href="http://127.0.0.1:8002/api/download_sample" class="btn-outline" style="text-decoration: none; display: inline-block;">Download Sample Log</a>
+            </div>
+        </section>
+
+        <!-- Loader -->
+        <div class="spinner-container" id="loader">
+            <div class="spinner"></div>
+            <div class="spinner-text">RUNNING PROBABILISTIC MODELS (BG/NBD & GAMMA-GAMMA)...</div>
+        </div>
+
+        <!-- Dashboard Stats Row (Initially Hidden) -->
+        <section class="stats-row" id="stats-row">
+            <div class="stat-card">
+                <div class="stat-header">
+                    <span class="stat-label">Total Revenue</span>
+                    <span class="stat-icon">💰</span>
+                </div>
+                <div class="stat-val" id="stat-revenue">$0</div>
+                <div class="stat-subtext">Sum of Quantity * Price (clean logs)</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-header">
+                    <span class="stat-label">Analyzed Customers</span>
+                    <span class="stat-icon">👥</span>
+                </div>
+                <div class="stat-val" id="stat-customers">0</div>
+                <div class="stat-subtext" id="stat-repeat-rate">Repeat Rate: --%</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-header">
+                    <span class="stat-label">Avg Predicted CLV</span>
+                    <span class="stat-icon">📈</span>
+                </div>
+                <div class="stat-val" id="stat-avg-clv">$0</div>
+                <div class="stat-subtext">Average 12-month forward CLV</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-header">
+                    <span class="stat-label">Dataset Max Date</span>
+                    <span class="stat-icon">📅</span>
+                </div>
+                <div class="stat-val" id="stat-max-date">--</div>
+                <div class="stat-subtext">Latest transaction timestamp</div>
+            </div>
+        </section>
+
+        <!-- Dashboard Charts Grid (Initially Hidden) -->
+        <section class="dashboard-grid" id="dashboard-grid">
+            <div class="card">
+                <div class="card-title">Customer Segmentation Breakdown</div>
+                <div class="chart-wrapper" id="chart-segments"></div>
+            </div>
+            <div class="card">
+                <div class="card-title">BTYD Expected Transactions & Active Heatmap</div>
+                <div class="chart-wrapper" id="chart-heatmap"></div>
+            </div>
+            <div class="card" style="grid-column: span 2;">
+                <div class="card-title">Expected 12M CLV vs Probability of Being Active P(Alive)</div>
+                <div class="chart-wrapper" id="chart-scatter"></div>
+            </div>
+        </section>
+
+        <!-- Top Customers Table Section (Initially Hidden) -->
+        <section class="table-section" id="table-section">
+            <div class="card table-card">
+                <div class="card-title" style="padding: 20px 24px; border:none; margin:0;">Top 100 Highest Value Customers (12M Predictive CLV)</div>
+                <div class="table-controls">
+                    <input type="text" class="search-input" id="search-input" placeholder="Search by Customer ID...">
+                    <button class="btn-outline" id="btn-export">Export Segmentation Results</button>
+                </div>
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Customer ID</th>
+                                <th>Frequency</th>
+                                <th>Recency (Days)</th>
+                                <th>T (Age in Days)</th>
+                                <th>Avg Ticket Value</th>
+                                <th>P(Active)</th>
+                                <th>Expected Tx (12M)</th>
+                                <th>Predicted Value (12M)</th>
+                                <th>Customer Segment</th>
+                            </tr>
+                        </thead>
+                        <tbody id="table-body">
+                            <!-- Populated dynamically -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        const API_URL = "http://127.0.0.1:8002/api";
+        let dashboardData = null;
+
+        // Dark mode logic
+        const themeToggle = document.getElementById('theme-toggle');
+        themeToggle.addEventListener('click', () => {
+            const html = document.documentElement;
+            if (html.getAttribute('data-theme') === 'light') {
+                html.setAttribute('data-theme', 'dark');
+                themeToggle.innerText = "Light Mode";
+            } else {
+                html.setAttribute('data-theme', 'light');
+                themeToggle.innerText = "Dark Mode";
+            }
+            if (dashboardData) {
+                renderCharts(); // Re-render charts with updated theme colors
+            }
+        });
+
+        // Trigger file input
+        const btnSelectFile = document.getElementById('btn-select-file');
+        const fileInput = document.getElementById('file-input');
+        const dropZone = document.getElementById('drop-zone');
+
+        btnSelectFile.addEventListener('click', () => fileInput.click());
+
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files.length > 0) {
+                uploadCSV(e.target.files[0]);
+            }
+        });
+
+        // Drag and drop logic
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.style.borderColor = 'var(--accent)';
+        });
+
+        dropZone.addEventListener('dragleave', () => {
+            dropZone.style.borderColor = 'var(--border-color)';
+        });
+
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.style.borderColor = 'var(--border-color)';
+            if (e.dataTransfer.files.length > 0) {
+                uploadCSV(e.dataTransfer.files[0]);
+            }
+        });
+
+        async function uploadCSV(file) {
+            document.getElementById('loader').style.display = 'flex';
+            document.getElementById('stats-row').style.display = 'none';
+            document.getElementById('dashboard-grid').style.display = 'none';
+            document.getElementById('table-section').style.display = 'none';
+            document.getElementById('drop-text').innerText = file.name;
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            try {
+                const response = await fetch(`${API_URL}/upload`, {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    const err = await response.json();
+                    throw new Error(err.detail || "Error uploading file.");
+                }
+
+                dashboardData = await response.json();
+                
+                // Show dashboard panels
+                document.getElementById('stats-row').style.display = 'grid';
+                document.getElementById('dashboard-grid').style.display = 'grid';
+                document.getElementById('table-section').style.display = 'block';
+                
+                updateStats();
+                populateTable();
+                renderCharts();
+                
+            } catch (err) {
+                alert(`Error processing file: ${err.message}`);
+            } finally {
+                document.getElementById('loader').style.display = 'none';
+            }
+        }
+
+        function updateStats() {
+            if (!dashboardData) return;
+            const stats = dashboardData.summary_stats;
+            
+            document.getElementById('stat-revenue').innerText = "$" + stats.total_revenue.toLocaleString(undefined, {maximumFractionDigits: 0});
+            document.getElementById('stat-customers').innerText = stats.total_customers.toLocaleString();
+            
+            const repeatRate = ((stats.repeat_customers / stats.total_customers) * 100).toFixed(1);
+            document.getElementById('stat-repeat-rate').innerText = `Repeat Customers: ${stats.repeat_customers.toLocaleString()} (${repeatRate}%)`;
+            
+            document.getElementById('stat-avg-clv').innerText = "$" + stats.average_clv.toLocaleString(undefined, {maximumFractionDigits: 2});
+            document.getElementById('stat-max-date').innerText = stats.max_date;
+        }
+
+        function populateTable(filterText = "") {
+            if (!dashboardData) return;
+            const tbody = document.getElementById('table-body');
+            tbody.innerHTML = "";
+            
+            const filtered = dashboardData.customers.filter(c => 
+                c.customer_id.toLowerCase().includes(filterText.toLowerCase())
+            );
+            
+            filtered.forEach(cust => {
+                const tr = document.createElement('tr');
+                let badgeClass = "badge-hibernating";
+                if (cust.segment.includes("Champions")) badgeClass = "badge-champ";
+                else if (cust.segment.includes("Loyal")) badgeClass = "badge-loyal";
+                else if (cust.segment.includes("At Risk")) badgeClass = "badge-atrisk";
+                
+                tr.innerHTML = `
+                    <td style="font-weight:600">${cust.customer_id}</td>
+                    <td>${cust.frequency}</td>
+                    <td>${cust.recency.toFixed(0)}</td>
+                    <td>${cust.T.toFixed(0)}</td>
+                    <td>$${cust.monetary_value.toFixed(2)}</td>
+                    <td style="font-weight:500; color: ${cust.p_alive > 0.7 ? 'var(--success)' : 'var(--danger)'}">${(cust.p_alive * 100).toFixed(1)}%</td>
+                    <td>${cust.expected_transactions.toFixed(2)}</td>
+                    <td style="font-weight:bold; color:var(--accent)">$${cust.clv_12m.toFixed(2)}</td>
+                    <td><span class="badge ${badgeClass}">${cust.segment}</span></td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        // Live filtering
+        document.getElementById('search-input').addEventListener('input', (e) => {
+            populateTable(e.target.value);
+        });
+
+        // CSV Export
+        document.getElementById('btn-export').addEventListener('click', () => {
+            if (!dashboardData) return;
+            
+            // Build CSV file contents
+            let csvContent = "data:text/csv;charset=utf-8,";
+            csvContent += "CustomerID,Frequency,Recency,T,AverageMonetaryValue,P_Alive,ExpectedTransactions12M,ExpectedMonetaryValue,CLV_12M,Segment\n";
+            
+            dashboardData.customers.forEach(c => {
+                csvContent += `${c.customer_id},${c.frequency},${c.recency},${c.T},${c.monetary_value},${c.p_alive},${c.expected_transactions},${c.expected_monetary_value},${c.clv_12m},"${c.segment}"\n`;
+            });
+            
+            const encodedUri = encodeURI(csvContent);
+            const link = document.createElement("a");
+            link.setAttribute("href", encodedUri);
+            link.setAttribute("download", "clv_segmentation_results.csv");
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        });
+
+        function renderCharts() {
+            if (!dashboardData) return;
+            
+            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+            const gridColor = isDark ? '#334155' : '#E2E8F0';
+            const fontColor = isDark ? '#94A3B8' : '#64748B';
+            const paperBgColor = 'rgba(0,0,0,0)';
+            
+            // 1. Segments distribution (Pie Chart)
+            const segData = dashboardData.segment_breakdown;
+            const segmentsPie = {
+                values: segData.map(s => s.count),
+                labels: segData.map(s => s.segment),
+                type: 'pie',
+                hole: 0.4,
+                marker: {
+                    colors: ['#EF4444', '#F59E0B', '#06B6D4', '#10B981']
+                },
+                textinfo: 'label+percent',
+                insidetextorientation: 'radial'
+            };
+            
+            const pieLayout = {
+                paper_bgcolor: paperBgColor,
+                plot_bgcolor: paperBgColor,
+                font: { color: fontColor, family: 'Plus Jakarta Sans' },
+                margin: { t: 10, b: 10, l: 10, r: 10 },
+                legend: { orientation: 'h', y: -0.1 }
+            };
+            Plotly.newPlot('chart-segments', [segmentsPie], pieLayout);
+            
+            // 2. Heatmap P(Alive) (Frequency vs Recency)
+            const heat = dashboardData.heatmap;
+            const heatmapTrace = {
+                x: heat.x_recency,
+                y: heat.y_frequency,
+                z: heat.z_palive,
+                type: 'heatmap',
+                colorscale: 'RdBu',
+                reversescale: true,
+                colorbar: {
+                    title: 'P(Active)',
+                    titlefont: { size: 10 }
+                }
+            };
+            
+            const heatLayout = {
+                paper_bgcolor: paperBgColor,
+                plot_bgcolor: paperBgColor,
+                font: { color: fontColor, family: 'Plus Jakarta Sans' },
+                xaxis: { title: 'Recency (Days)', gridcolor: gridColor },
+                yaxis: { title: 'Frequency (Repeat Purchases)', gridcolor: gridColor },
+                margin: { t: 20, b: 40, l: 50, r: 10 }
+            };
+            Plotly.newPlot('chart-heatmap', [heatmapTrace], heatLayout);
+            
+            // 3. Scatter plot: Expected CLV vs P(Alive)
+            const scat = dashboardData.scatter;
+            const segments = [...new Set(scat.map(s => s.segment))];
+            
+            const scatterTraces = segments.map(seg => {
+                const segSubset = scat.filter(s => s.segment === seg);
+                return {
+                    x: segSubset.map(s => s.x_clv),
+                    y: segSubset.map(s => s.y_palive),
+                    mode: 'markers',
+                    type: 'scatter',
+                    name: seg,
+                    marker: {
+                        size: 8,
+                        opacity: 0.7
+                    }
+                };
+            });
+            
+            const scatterLayout = {
+                paper_bgcolor: paperBgColor,
+                plot_bgcolor: paperBgColor,
+                font: { color: fontColor, family: 'Plus Jakarta Sans' },
+                xaxis: { title: 'Predicted 12M Customer Value ($)', gridcolor: gridColor },
+                yaxis: { title: 'Probability of Being Active P(Alive)', gridcolor: gridColor },
+                margin: { t: 20, b: 75, l: 50, r: 10 },
+                legend: { orientation: 'h', y: -0.3 }
+            };
+            Plotly.newPlot('chart-scatter', scatterTraces, scatterLayout);
+        }
+    </script>
+</body>
+</html>
